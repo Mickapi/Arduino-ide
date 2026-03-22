@@ -1,0 +1,167 @@
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <HardwareSerial.h>
+#include <time.h>
+
+// ---------------- Wi-Fi ----------------
+#define WIFI_SSID "Mickey"
+#define WIFI_PASS "123456789"
+
+// ---------------- Firebase ----------------
+#define API_KEY      "AIzaSyDT3c2KYTUB84sRxy6CRDtwvm0KYw3lyxk"
+#define DATABASE_URL "https://iotsmartfarm-4df5e-default-rtdb.asia-southeast1.firebasedatabase.app/"
+#define USER_EMAIL   "mickeyrider69@outlook.co.th"
+#define USER_PASS    "123456"
+
+// ---------------- RFID Serial ----------------
+#define RXD2 25
+#define TXD2 26
+
+// ---------------- Cow ID ----------------
+// ⚠️ เปลี่ยนตาม ESP32 แต่ละตัว: cow_01 ~ cow_06
+#define COW_ID "cow_01"
+
+// ---------------- Known RFID Tags ----------------
+// ⚠️ ควรย้ายไปเก็บใน Firebase ในอนาคต เพื่อง่ายต่อการแก้ไข
+const int TAG_COUNT = 5;
+String targetTags[TAG_COUNT] = {
+  "52460280255023010CE201030405060708090501",
+  "52460280255023010CE20250833236650501",
+  "52460280255023010CE203502C62812954050",
+  "52460280255023010CE204502C63E5D47D0501",
+  "52460280255023010CE205402C63E49C7E0501"
+};
+String tagNames[TAG_COUNT] = {
+  "Tag_1", "Tag_2", "Tag_3", "Tag_4", "Tag_5"
+};
+
+// ---------------- Firebase Objects ----------------
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+// ─── รอ WiFi ───────────────────────────────────────────────────────────
+static void waitForWiFi() {
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("Connecting WiFi");
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+    if (millis() - start > 20000) {
+      Serial.println("\nWiFi timeout, restarting...");
+      ESP.restart();
+    }
+  }
+  Serial.println("\nWiFi connected → " + WiFi.localIP().toString());
+}
+
+// ─── Sync NTP ──────────────────────────────────────────────────────────
+static void syncTime() {
+  // UTC+7 สำหรับประเทศไทย
+  configTime(7 * 3600, 0, "pool.ntp.org", "time.nist.gov");
+  Serial.print("Sync time");
+  time_t now = time(nullptr);
+  while (now < 1700000000) {
+    delay(300);
+    Serial.print(".");
+    now = time(nullptr);
+  }
+  Serial.println("\nTime synced");
+}
+
+// ─── Helper: ส่ง String ไป Firebase ──────────────────────────────────
+static void sendString(const String& path, const String& value) {
+  if (Firebase.RTDB.setString(&fbdo, path.c_str(), value)) {
+    Serial.printf("[Firebase] OK  %s = %s\n", path.c_str(), value.c_str());
+  } else {
+    Serial.printf("[Firebase] ERR %s → %s\n", path.c_str(), fbdo.errorReason().c_str());
+  }
+}
+
+// ─── Helper: ส่ง timestamp (Unix epoch) ──────────────────────────────
+static void sendTimestamp(const String& path) {
+  time_t now = time(nullptr);
+  if (Firebase.RTDB.setInt(&fbdo, path.c_str(), (int)now)) {
+    Serial.printf("[Firebase] OK  %s = %ld\n", path.c_str(), now);
+  } else {
+    Serial.printf("[Firebase] ERR %s → %s\n", path.c_str(), fbdo.errorReason().c_str());
+  }
+}
+
+// ─── ส่งข้อมูล RFID ขึ้น Firebase ─────────────────────────────────────
+// Path: /users/{uid}/sensors/cow_01/rfid/
+//         ├── epc        → "52460280255023010CE201..."
+//         ├── tag_name   → "Tag_1"  (หรือ "unknown")
+//         └── timestamp  → 1718000000 (Unix epoch, UTC+7)
+static void uploadRFID(const String& epc, const String& tagName) {
+  String uid   = String(auth.token.uid.c_str());
+  String base  = "/users/" + uid + "/sensors/" COW_ID + "/rfid";
+
+  sendString(base + "/epc",       epc);
+  sendString(base + "/tag_name",  tagName);
+  sendTimestamp(base + "/timestamp");
+}
+
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(115200, SERIAL_8N1, RXD2, TXD2);
+
+  waitForWiFi();
+  syncTime();
+
+  config.api_key      = API_KEY;
+  config.database_url = DATABASE_URL;
+  auth.user.email     = USER_EMAIL;
+  auth.user.password  = USER_PASS;
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+
+  Serial.println("Firebase ready");
+  Serial.println("--- Cow Smart Collar: Scanning Ready (COW: " COW_ID ") ---");
+}
+
+void loop() {
+  if (Serial2.available()) {
+    String rawHex = "";
+
+    // อ่านค่า HEX จาก RFID Reader
+    while (Serial2.available()) {
+      byte b = Serial2.read();
+      if (b == 0x00) continue;          // ข้าม null byte
+      if (b < 0x10) rawHex += "0";      // zero-pad
+      rawHex += String(b, HEX);
+    }
+
+    if (rawHex.length() == 0) return;   // ไม่มีข้อมูล ข้ามรอบนี้
+
+    rawHex.toUpperCase();
+    Serial.println("-------------------------");
+    Serial.println("[Detected EPC]: " + rawHex);
+
+    // ── จับคู่กับ tag ที่รู้จัก ──────────────────────────────────────
+    String matchedTag = "unknown";
+    for (int i = 0; i < TAG_COUNT; i++) {
+      if (rawHex.indexOf(targetTags[i]) >= 0) {
+        matchedTag = tagNames[i];
+        Serial.println(">>> MATCH: " + matchedTag);
+        break;
+      }
+    }
+
+    if (matchedTag == "unknown") {
+      Serial.println(">>> Unknown tag — still uploading EPC for logging");
+    }
+
+    // ── ส่งขึ้น Firebase เสมอ ทั้ง match และ unknown ──────────────
+    if (Firebase.ready()) {
+      uploadRFID(rawHex, matchedTag);
+    } else {
+      Serial.println("[Firebase] Not ready, skipping upload");
+    }
+
+    Serial.println("-------------------------");
+  }
+
+  delay(200);
+}
